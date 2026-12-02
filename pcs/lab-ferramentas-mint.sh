@@ -18,6 +18,7 @@
 #   mensagem SEG TEXTO  faixa de mensagem na tela dos alunos por SEG segundos (não trava nada)
 #   internet cortar|liberar|status   corta/volta a internet do aluno (a rede do lab continua)
 #   receber-arquivo area|publico ARQ   (usado por 'lab enviar') coloca o arquivo na área de trabalho do aluno ou na pasta Material
+#   abrir-arquivo NOME  abre um arquivo da área de trabalho do aluno (imagem -> Drawing, para desenhar por cima; outros -> programa padrão)
 #   reiniciar-veyon     reinicia só o Veyon (limpa x11vnc preso) para as telas voltarem a aparecer
 # Todos funcionam de três jeitos:
 #   a) pelo SSH do professor:  lab <acao> [todos|a1 b2 ...]   (comando "lab" do Bazzite)
@@ -31,7 +32,7 @@ trap 'echo "  [ERRO] falhou na linha $LINENO: $BASH_COMMAND (código $?)" >&2' E
 ALUNO="aluno"
 LIB="/usr/local/lib/lab"
 SUDOERS="/etc/sudoers.d/lab-comandos"
-CMDS=(fechar-roblox tirar-conta-roblox fechar-apps bloquear-input liberar-input travar-tela liberar-tela reiniciar desligar sair entrar estado reiniciar-veyon abrir-app volume abrir-site mensagem internet receber-arquivo)
+CMDS=(fechar-roblox tirar-conta-roblox fechar-apps bloquear-input liberar-input travar-tela liberar-tela reiniciar desligar sair entrar estado reiniciar-veyon abrir-app volume abrir-site mensagem internet receber-arquivo abrir-arquivo)
 ok()   { echo "  [ok] $*"; }
 info() { echo "==> $*"; }
 
@@ -552,6 +553,29 @@ fi
 rm -f "$origem"; rmdir "$(dirname "$origem")" 2>/dev/null || true
 EOF
 
+# -------------------------------------------------------------------- abrir-arquivo
+cat > "$LIB/abrir-arquivo" <<'EOF'
+#!/usr/bin/env bash
+# abrir-arquivo NOME : abre o arquivo NOME da área de trabalho do aluno na tela dele (usado por "lab abrir-arquivo").
+#   Imagem (png/jpg/bmp) -> Drawing (o "paint"), para desenhar/escrever por cima. Outros -> programa padrão (gio open).
+source "$(dirname "$(readlink -f "$0")")/_comum"
+nome="$*"; nome="${nome//[^A-Za-z0-9._ À-ÿ()+-]/_}"
+[[ -n "${nome// /}" && "$nome" != .* ]] || { echo "$(hostname): diga o nome do arquivo da área de trabalho"; exit 2; }
+pasta="$(xdg-user-dir DESKTOP 2>/dev/null)"; [[ -d "$pasta" ]] || pasta="$HOME/Desktop"
+arq="$pasta/$nome"
+[[ -f "$arq" && ! -L "$arq" ]] || { echo "$(hostname): '$nome' não está na área de trabalho do aluno"; exit 1; }
+case "${nome,,}" in
+  *.png|*.jpg|*.jpeg|*.bmp)
+    if command -v drawing >/dev/null; then setsid nohup drawing "$arq" >/dev/null 2>&1 < /dev/null &
+      # maximiza a janela (a imagem aparece inteira); espera até 15 s a janela surgir
+      ( for _ in $(seq 1 30); do sleep 0.5; w="$(wmctrl -lp 2>/dev/null | awk -v p="$!" '$3==p{print $1; exit}')"
+          [[ -n "$w" ]] && { wmctrl -i -r "$w" -b add,maximized_vert,maximized_horz; wmctrl -i -a "$w"; break; }; done ) >/dev/null 2>&1 &
+      echo "$(hostname): abriu '$nome' no Drawing"; exit 0; fi ;;
+esac
+setsid nohup gio open "$arq" >/dev/null 2>&1 < /dev/null &
+echo "$(hostname): abriu '$nome' no programa padrão"
+EOF
+
 # ------------------------------------------------------------------ reiniciar-veyon
 cat > "$LIB/reiniciar-veyon" <<'EOF'
 #!/usr/bin/env bash
@@ -579,7 +603,7 @@ for c in "${CMDS[@]}" _comum overlay-tela.py abrir-app.py mensagem-rapida.py; do
 {
   echo "# Gerado por lab-ferramentas-mint.sh: admins rodam SÓ estas ferramentas sem senha, sem argumentos."
   for c in "${CMDS[@]}"; do
-    if [[ "$c" == travar-tela || "$c" == abrir-app || "$c" == volume || "$c" == abrir-site || "$c" == mensagem || "$c" == internet || "$c" == receber-arquivo ]]; then echo "%sudo ALL=(root) NOPASSWD: $LIB/$c"; else echo "%sudo ALL=(root) NOPASSWD: $LIB/$c \"\""; fi
+    if [[ "$c" == travar-tela || "$c" == abrir-app || "$c" == volume || "$c" == abrir-site || "$c" == mensagem || "$c" == internet || "$c" == receber-arquivo || "$c" == abrir-arquivo ]]; then echo "%sudo ALL=(root) NOPASSWD: $LIB/$c"; else echo "%sudo ALL=(root) NOPASSWD: $LIB/$c \"\""; fi
   done
 } > "$SUDOERS"
 chmod 440 "$SUDOERS"

@@ -4,6 +4,10 @@
 #   - Ligar: o relógio interno do PC (RTC) fica programado para o próximo horário de ligar; funciona com o PC
 #     desligado e sem precisar do computador do professor. (O professor também manda Wake-on-LAN como reserva.)
 #   - Desligar: no horário marcado o PC desliga sozinho; 5 minutos antes aparece um aviso na tela do aluno.
+#   - Desligou à força (botão segurado, tirou da tomada)? Durante a aula o relógio fica sempre programado para "daqui a
+#     5 minutos": se alguém forçar o desligamento, o PC liga de novo sozinho em até 5 min e volta à rotina.
+#     Um desligamento normal (professor, Veyon, horário) troca o alarme para o próximo "ligar" (manhã seguinte).
+#     (Se tirarem da tomada, o PC só volta se a BIOS estiver com "AC Recovery/Comportamento de CA" = Ligar.)
 #   - Se o PC for ligado fora do horário (evento à noite, manutenção), ele NÃO desliga sozinho: só desliga
 #     nos 3 minutos depois do horário de desligar.
 # Padrão: segunda a sexta, liga 08:00 e desliga 16:57; sábado e domingo não liga.
@@ -21,7 +25,8 @@ echo "Máquina: $(hostname)"
 
 if [[ "${1:-}" == "--desfazer" ]]; then
   systemctl disable --now lab-horario.timer >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/lab-horario.{timer,service} /etc/sudoers.d/lab-horario "$LIB/horario" /var/lib/lab/horario-adiado
+  systemctl disable --now lab-horario-parada.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/lab-horario.{timer,service} /etc/systemd/system/lab-horario-parada.service /etc/sudoers.d/lab-horario "$LIB/horario" /var/lib/lab/horario-adiado
   echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null || true
   systemctl daemon-reload; ok "horário automático removido (a configuração $CONF foi mantida)"; exit 0
 fi
@@ -64,10 +69,18 @@ desligar_hoje() {   # horário efetivo de desligar hoje (epoch), considerando o 
   e=$(quando "$d" "$h"); a=$(cat "$ADI" 2>/dev/null)
   [[ "$a" =~ ^[0-9]+$ && $(date -d "@$a" +%F) == "$d" && $a -gt $e ]] && e=$a
   echo "$e"; }
-programa_rtc() {
-  local p atual; p=$(proximo_ligar); [[ -n "$p" ]] || { echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null; return; }
+programa_rtc() {   # programa_rtc [vigilia]: com "vigilia", durante a aula o alarme fica em "agora + 5 min"
+  local p atual o agora ini h; p=$(proximo_ligar); agora=$(date +%s)
+  if [[ "${1:-}" == vigilia ]]; then
+    o=$(desligar_hoje); h=$(campo "$(dia_de "$(date +%F)")" 2)
+    if [[ -n "$o" && "$h" =~ ^[0-9]{2}:[0-9]{2}$ ]]; then
+      ini=$(quando "$(date +%F)" "$h")
+      (( agora >= ini && agora + 300 < o )) && p=$(( agora + 300 ))
+    fi
+  fi
+  [[ -n "$p" ]] || { echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null; return; }
   atual=$(cat /sys/class/rtc/rtc0/wakealarm 2>/dev/null)
-  if [[ "$atual" != "$p" ]]; then echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null; echo "$p" > /sys/class/rtc/rtc0/wakealarm 2>/dev/null && log "relógio programado para ligar em $(date -d "@$p" '+%a %F %H:%M')"; fi; }
+  if [[ "$atual" != "$p" ]]; then echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null; echo "$p" > /sys/class/rtc/rtc0/wakealarm 2>/dev/null && { (( p - agora > 900 )) && log "relógio programado para ligar em $(date -d "@$p" '+%a %F %H:%M')"; }; fi; }
 mostrar() {
   local d linha="" p o
   for d in "${DIAS[@]}"; do l=$(campo "$d" 2); s=$(campo "$d" 3); [[ "$l" == - || -z "$l" ]] && linha+="$d=- " || linha+="$d=$l-$s "; done
@@ -93,8 +106,10 @@ case "${1:-mostrar}" in
     if (( 10#$m > 0 )); then o=$(desligar_hoje); [[ -n "$o" ]] || { echo "$(hostname): hoje não tem desligamento automático"; exit 0; }
       echo $(( o + 10#$m * 60 )) > "$ADI"; log "desligamento de hoje adiado $m min"; fi
     mostrar ;;
+  parada)   # chamado pelo serviço ao desligar/reiniciar normalmente: o alarme passa a ser o próximo "ligar" (sem vigília)
+    programa_rtc; log "parada normal: relógio programado para o próximo horário de ligar" ;;
   tick)
-    programa_rtc
+    programa_rtc vigilia
     o=$(desligar_hoje); [[ -n "$o" ]] || exit 0
     agora=$(date +%s)
     if (( agora >= o - 300 && agora < o - 240 )) && [[ ! -e /run/lab-horario-avisado ]]; then
@@ -129,7 +144,19 @@ Persistent=false
 [Install]
 WantedBy=timers.target
 EOF
-systemctl daemon-reload; systemctl enable --now lab-horario.timer >/dev/null 2>&1
+cat > /etc/systemd/system/lab-horario-parada.service <<EOF
+[Unit]
+Description=Ao desligar normalmente, programa o relógio para o próximo horário de ligar
+DefaultDependencies=yes
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=$LIB/horario parada
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload; systemctl enable --now lab-horario-parada.service >/dev/null 2>&1; systemctl enable --now lab-horario.timer >/dev/null 2>&1
 ok "timer lab-horario (a cada minuto)"
 
 printf '%%sudo ALL=(root) NOPASSWD: %s/horario\n' "$LIB" > /etc/sudoers.d/lab-horario
